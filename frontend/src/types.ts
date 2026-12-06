@@ -1,5 +1,5 @@
 // 与后端序列化结构对齐的前端类型
-export type Role = 'customer' | 'service' | 'prepress' | 'workshop'
+export type Role = 'customer' | 'service' | 'prepress' | 'workshop' | 'qc' | 'delivery'
 
 export interface User {
   id: number
@@ -273,6 +273,166 @@ export interface ApiErrorBody {
   error: { code: string; message: string; [k: string]: unknown }
 }
 
+// ---- 质检 / 返工 / 配送 ----
+
+export type QcUnitStatus =
+  | 'waiting' | 'inspecting' | 'passed' | 'quarantined'
+  | 'rework_planned' | 'rework_done' | 'closed'
+
+export interface QcChecks {
+  check_content: boolean
+  check_paper: boolean
+  check_duplex: boolean
+  check_soil: boolean
+}
+
+export interface QcInspection {
+  id: number
+  unit_id: number
+  order_id: number
+  inspector_id: number
+  inspector_name: string
+  is_recheck: boolean
+  recheck_of_id?: number | null
+  check_content: boolean
+  check_paper: boolean
+  check_duplex: boolean
+  check_soil: boolean
+  verdict: 'passed' | 'failed'
+  fail_fields: string[]
+  note: string
+  created_at: string
+  evidences?: QcEvidence[]
+}
+
+export interface QcEvidence {
+  id: number
+  inspection_id: number
+  unit_id: number
+  file_id?: number | null
+  photo_url?: string | null
+  note: string
+  created_at: string
+}
+
+export interface QcUnit {
+  id: number
+  unit_no: string
+  work_order_id: number
+  wo_no?: string | null
+  order_id: number
+  order_no?: string
+  title?: string
+  order_title?: string
+  proof_version_id: number
+  paper_batch: string
+  seq_index: number
+  seq_from: number
+  seq_to: number
+  due_count: number
+  sample_count: number
+  rework_of_unit_id?: number | null
+  is_rework_unit: boolean
+  status: QcUnitStatus
+  released_qty: number
+  due_produced: number
+  due_remaining: number
+  samples_have: number
+  samples_missing: number
+  picked_qty: number
+  pickable_qty: number
+  producer_name?: string | null
+  operator_name?: string | null
+  producer_id?: number | null
+  ready_for_qc: boolean
+  latest_inspection?: QcInspection | null
+  created_at: string
+  updated_at: string
+  order_qty?: number
+  delivery_date?: string
+}
+
+export type ReworkStatus =
+  | 'requested' | 'approved' | 'rejected' | 'claimed' | 'done' | 'cancelled'
+
+export interface ReworkOrder {
+  id: number
+  rework_no: string
+  order_id: number
+  source_unit_id: number
+  source_unit_no?: string | null
+  source_due_count?: number | null
+  work_order_id: number
+  reason: string
+  redo_qty: number
+  cost_bearer: 'workshop' | 'customer' | 'factory'
+  status: ReworkStatus
+  requested_by_id?: number | null
+  requested_at: string
+  decided_by_id?: number | null
+  decided_at?: string | null
+  decision_note: string
+  new_permit_id?: number | null
+  new_work_order_id?: number | null
+  new_unit_id?: number | null
+  completed_at?: string | null
+}
+
+export interface QualitySummary {
+  order_id: number
+  order_no: string
+  ordered_qty: number
+  due_produced: number
+  not_started_qty: number
+  sample_used: number
+  waiting_inspection_qty: number
+  quarantined_qty: number
+  scrapped_qty: number
+  repaired_qty: number
+  released_qty: number
+  delivered_qty: number
+  open_delivery_gap: number
+  open_rework_count: number
+  open_trace_count: number
+  released_within_order: boolean
+  delivered_within_released: boolean
+  fully_delivered: boolean
+  unit_strategy: string
+  unit_size: number
+  samples_per_unit: number
+  units: QcUnit[]
+}
+
+export interface QualityBoardRow {
+  order_id: number
+  order_no: string
+  title: string
+  delivery_date: string
+  status: OrderStatus
+  ordered_qty: number
+  not_started_qty: number
+  released_qty: number
+  delivered_qty: number
+  quarantined_qty: number
+  waiting_inspection_qty: number
+  open_delivery_gap: number
+  open_rework_count: number
+  fully_delivered: boolean
+}
+
+export interface QualityTrace {
+  id: number
+  order_id: number
+  unit_id?: number | null
+  raised_by_id?: number | null
+  reason: string
+  finding: string
+  status: 'open' | 'closed'
+  closed_note: string
+  created_at: string
+  closed_at?: string | null
+}
+
 export const DEMO_ACCOUNTS: Array<{ username: string; password: string; name: string; role: Role; station?: string; color: string }> = [
   { username: 'customer', password: 'demo1234', name: '王晓明', role: 'customer', color: '#2563eb' },
   { username: 'customer2', password: 'demo1234', name: '李婉', role: 'customer', color: '#0ea5e9' },
@@ -280,6 +440,9 @@ export const DEMO_ACCOUNTS: Array<{ username: string; password: string; name: st
   { username: 'prepress', password: 'demo1234', name: '陈印前', role: 'prepress', color: '#0d9488' },
   { username: 'workshop', password: 'demo1234', name: '赵机长', role: 'workshop', station: 'WS-01', color: '#d97706' },
   { username: 'workshop2', password: 'demo1234', name: '孙岗', role: 'workshop', station: 'WS-02', color: '#dc2626' },
+  { username: 'qc', password: 'demo1234', name: '周质检', role: 'qc', station: 'QC-01', color: '#0891b2' },
+  { username: 'qc2', password: 'demo1234', name: '吴复核', role: 'qc', station: 'QC-02', color: '#0e7490' },
+  { username: 'delivery', password: 'demo1234', name: '郑配送', role: 'delivery', station: 'DLV-01', color: '#65a30d' },
 ]
 
 export const ROLE_LABEL: Record<Role, string> = {
@@ -287,6 +450,8 @@ export const ROLE_LABEL: Record<Role, string> = {
   service: '客服',
   prepress: '印前',
   workshop: '车间',
+  qc: '质检员',
+  delivery: '配送员',
 }
 
 export const ORDER_STATUS_META: Record<OrderStatus, { label: string; cls: string }> = {
@@ -318,6 +483,38 @@ export const WO_STATUS_META: Record<string, { label: string; cls: string }> = {
   active: { label: '生产中', cls: 'badge-blue' },
   stopped: { label: '已停工', cls: 'badge-amber' },
   completed: { label: '已完工', cls: 'badge-green' },
+}
+
+export const QC_UNIT_STATUS_META: Record<string, { label: string; cls: string }> = {
+  waiting: { label: '待检', cls: 'badge-amber' },
+  inspecting: { label: '检验中', cls: 'badge-blue' },
+  passed: { label: '已放行', cls: 'badge-green' },
+  quarantined: { label: '隔离', cls: 'badge-red' },
+  rework_planned: { label: '已转返工', cls: 'badge-violet' },
+  rework_done: { label: '返工完成', cls: 'badge-green' },
+  closed: { label: '实物已闭合', cls: 'badge-gray' },
+}
+
+export const REWORK_STATUS_META: Record<string, { label: string; cls: string }> = {
+  requested: { label: '待客服审批', cls: 'badge-amber' },
+  approved: { label: '已批准待领取', cls: 'badge-blue' },
+  rejected: { label: '已驳回', cls: 'badge-red' },
+  claimed: { label: '返工生产中', cls: 'badge-violet' },
+  done: { label: '返工完成抵缺口', cls: 'badge-green' },
+  cancelled: { label: '已取消', cls: 'badge-gray' },
+}
+
+export const QC_CHECK_FIELDS: Array<{ key: keyof QcChecks; label: string }> = [
+  { key: 'check_content', label: '内容与签样一致' },
+  { key: 'check_paper', label: '纸张' },
+  { key: 'check_duplex', label: '双面方向' },
+  { key: 'check_soil', label: '污损' },
+]
+
+export const COST_BEARER_META: Record<string, string> = {
+  workshop: '车间承担',
+  customer: '客户承担',
+  factory: '厂方承担',
 }
 
 export function fenToYuan(fen: number | undefined | null): string {

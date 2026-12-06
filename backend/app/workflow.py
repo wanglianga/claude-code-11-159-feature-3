@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import storage
+from . import qc as qc_flow
 from .audit import add_event
 from .db import now_iso, query_all, query_one, transaction
 from .errors import ApiError, bad_request, conflict, forbidden, not_found
@@ -787,7 +788,7 @@ def list_claimable_permits(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         """SELECT pm.*, o.order_no, o.title, o.customer_id, o.paper, o.size_label, o.size_mm,
                   o.sides, o.quantity, o.delivery_date, o.status AS order_status
            FROM permits pm JOIN orders o ON o.id=pm.order_id
-           WHERE pm.status='issued' ORDER BY pm.issued_at""",
+           WHERE pm.status='issued' AND pm.permit_kind='production' ORDER BY pm.issued_at""",
     )
     out = []
     for r in rows:
@@ -889,6 +890,9 @@ def claim_permit(conn: sqlite3.Connection, user: dict[str, Any], permit_id: int,
         wo_id = cur.lastrowid
         conn.execute("UPDATE permits SET work_order_id=? WHERE id=?", (wo_id, permit_id))
         conn.execute("UPDATE orders SET status='claimed', updated_at=? WHERE id=?", (now, order["id"]))
+        # 开工前固定唯一一套质检单元生成策略（失败后不可临时拆小）
+        wo_row = query_one(conn, "SELECT * FROM work_orders WHERE id=?", (wo_id,))
+        qc_flow.ensure_production_plan(conn, wo_row)
         add_event(conn, "work_claimed", order_id=order["id"], user=user,
                   detail={"permit_no": fresh["permit_no"], "wo_no": wo_no, "work_order_id": wo_id,
                           "operator": user["display_name"], "station": station_name,
@@ -909,9 +913,22 @@ def complete_work_order(conn: sqlite3.Connection, user: dict[str, Any], wo_id: i
             raise conflict("WO_NOT_ACTIVE", f"工单当前状态为 {fresh['status']}")
         now = now_iso()
         conn.execute("UPDATE work_orders SET status='completed', completed_at=? WHERE id=?", (now, wo_id))
-        conn.execute("UPDATE orders SET status='completed', updated_at=? WHERE id=?", (now, wo["order_id"]))
+        # 生产完工 ≠ 可交付：只有客户订购数量全部由“已放行应交份”配送领走，订单才完结；
+        # 仍有待检/隔离/返工缺口时订单保持 claimed，配送无法提前领取未放行件。
+        summary = qc_flow.quality_summary(conn, wo["order_id"])
+        if summary["fully_delivered"]:
+            conn.execute("UPDATE orders SET status='completed', updated_at=? WHERE id=?", (now, wo["order_id"]))
+            order_status = "completed"
+        else:
+            order_status = "claimed"
         add_event(conn, "work_completed", order_id=wo["order_id"], user=user,
-                  detail={"work_order_id": wo_id, "wo_no": wo["wo_no"], "completed_at": now})
+                  detail={"work_order_id": wo_id, "wo_no": wo["wo_no"], "completed_at": now,
+                          "order_status_after": order_status,
+                          "released_qty": summary["released_qty"],
+                          "delivered_qty": summary["delivered_qty"],
+                          "quarantined_qty": summary["quarantined_qty"],
+                          "waiting_inspection_qty": summary["waiting_inspection_qty"],
+                          "open_delivery_gap": summary["open_delivery_gap"]})
         wo = query_one(conn, "SELECT * FROM work_orders WHERE id=?", (wo_id,))
     return _wo_dict(conn, wo)
 

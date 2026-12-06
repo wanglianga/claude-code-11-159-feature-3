@@ -3,7 +3,8 @@ import { api, ApiError } from '../api'
 import { useApp } from '../store'
 import {
   type CancelRequest, type ChangeRequest, type OrderDetail, type OrderSummary, type Quote,
-  type Todo, ORDER_STATUS_META, fenToYuan, fmtDateTime, fmtDate,
+  type QualityBoardRow, type ReworkOrder, type Todo,
+  ORDER_STATUS_META, REWORK_STATUS_META, COST_BEARER_META, fenToYuan, fmtDateTime, fmtDate,
 } from '../types'
 import { Badge, Empty, Loading, Modal, StatusBadge } from '../components/ui'
 import {
@@ -28,7 +29,12 @@ export default function ServicePage() {
   const [queues, setQueues] = useState<Queues | null>(null)
   const [todos, setTodos] = useState<Todo[]>([])
   const [loading, setLoading] = useState(true)
-  const [tab, setTab] = useState<'quote' | 'change' | 'cancel' | 'orders'>('quote')
+  const [tab, setTab] = useState<'quote' | 'change' | 'cancel' | 'orders' | 'quality'>('quote')
+  const [qualityBoard, setQualityBoard] = useState<QualityBoardRow[]>([])
+  const [reworks, setReworks] = useState<ReworkOrder[]>([])
+  const [reworkTarget, setReworkTarget] = useState<ReworkOrder | null>(null)
+  const [reworkNote, setReworkNote] = useState('')
+  const [reworkBusy, setReworkBusy] = useState(false)
 
   const [quoteTarget, setQuoteTarget] = useState<QuoteTarget>(null)
   const [lines, setLines] = useState<QuoteLineDraft[]>([{ name: '', yuan: '' }])
@@ -52,17 +58,31 @@ export default function ServicePage() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [q, t] = await Promise.all([
+      const [q, t, qb, rw] = await Promise.all([
         api.get<Queues>('/api/service/queues'),
         api.get<{ todos: Todo[] }>('/api/auth/todos'),
+        api.get<{ board: QualityBoardRow[] }>('/api/service/quality-board').catch(() => ({ board: [] })),
+        api.get<{ reworks: ReworkOrder[] }>('/api/service/reworks').catch(() => ({ reworks: [] })),
       ])
-      setQueues(q); setTodos(t.todos)
+      setQueues(q); setTodos(t.todos); setQualityBoard(qb.board); setReworks(rw.reworks)
     } catch (e) {
       toast('error', '队列加载失败', e instanceof Error ? e.message : '')
     } finally {
       setLoading(false)
     }
   }, [toast])
+
+  const decideRework = async (decision: 'approve' | 'reject') => {
+    if (!reworkTarget) return
+    setReworkBusy(true)
+    try {
+      await api.post(`/api/rework/${reworkTarget.id}/decide`, { decision, note: reworkNote })
+      toast('success', decision === 'approve' ? '返工已批准，车间可领新生产许可' : '返工申请已驳回')
+      setReworkTarget(null); setReworkNote(''); await load()
+    } catch (e) {
+      toast('error', '返工受理失败', e instanceof ApiError ? e.message : String(e))
+    } finally { setReworkBusy(false) }
+  }
 
   useEffect(() => { void load() }, [load])
 
@@ -141,6 +161,7 @@ export default function ServicePage() {
     quote: queues?.quote_orders.length ?? 0,
     change: queues?.changes.length ?? 0,
     cancel: queues?.cancels.length ?? 0,
+    rework: reworks.filter((r) => r.status === 'requested').length,
   }
 
   return (
@@ -160,6 +181,7 @@ export default function ServicePage() {
               if (t.kind === 'quote_due') setTab('quote')
               else if (t.kind === 'change_quote_due') setTab('change')
               else if (t.kind === 'cancel_handle_due') setTab('cancel')
+              else if (t.kind === 'rework_decide_due') setTab('quality')
               else openDetail(t.order_id)
             }}>
               <span className="dot" style={{ background: 'var(--primary)' }} />
@@ -178,7 +200,7 @@ export default function ServicePage() {
 
       <div className="card" style={{ padding: 6, marginBottom: 16 }}>
         <div className="flex gap-6" style={{ padding: 6 }}>
-          {([['quote', `待报价 (${counts.quote})`], ['change', `变更 (${counts.change})`], ['cancel', `取消 (${counts.cancel})`], ['orders', '全部订单']] as const).map(([k, label]) => (
+          {([['quote', `待报价 (${counts.quote})`], ['change', `变更 (${counts.change})`], ['cancel', `取消 (${counts.cancel})`], ['quality', `交期与返工 (${counts.rework})`], ['orders', '全部订单']] as const).map(([k, label]) => (
             <button key={k} className={`btn ${tab === k ? 'btn-primary' : ''}`} onClick={() => setTab(k)}>{label}</button>
           ))}
         </div>
@@ -267,6 +289,67 @@ export default function ServicePage() {
             </div>
           )}
 
+          {tab === 'quality' && (
+            <div style={{ display: 'grid', gap: 16 }}>
+              <div className="card-title">交期与质量数量对账（试样耗用 / 待检占用 / 已放行 / 已交出）</div>
+              <div className="card">
+                <div className="table-wrap">
+                  <table className="data">
+                    <thead>
+                      <tr><th>订单</th><th>交期</th><th>订购</th><th>未投产</th><th>待检占用</th><th>隔离</th><th>已放行</th><th>已交出</th><th>待交缺口</th><th>返工</th><th>状态</th></tr>
+                    </thead>
+                    <tbody>
+                      {qualityBoard.length === 0 && <tr><td colSpan={11} className="small muted">暂无已进入质检的订单</td></tr>}
+                      {qualityBoard.map((b) => (
+                        <tr key={b.order_id}>
+                          <td className="small"><b>{b.order_no}</b><div className="muted ellipsis" style={{ maxWidth: 180 }}>{b.title}</div></td>
+                          <td className="small">{fmtDate(b.delivery_date)}</td>
+                          <td className="num">{b.ordered_qty}</td>
+                          <td className="num">{b.not_started_qty}</td>
+                          <td className="num" style={{ color: b.waiting_inspection_qty ? 'var(--amber)' : undefined }}>{b.waiting_inspection_qty}</td>
+                          <td className="num" style={{ color: b.quarantined_qty ? 'var(--red)' : undefined }}>{b.quarantined_qty}</td>
+                          <td className="num" style={{ color: 'var(--green)' }}>{b.released_qty}</td>
+                          <td className="num">{b.delivered_qty}</td>
+                          <td className="num">{b.open_delivery_gap}</td>
+                          <td className="num">{b.open_rework_count}</td>
+                          <td><StatusBadge status={b.status} map={ORDER_STATUS_META} /></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="card-title">返工单审批（写明原隔离单元、允许重做数量、原因与成本承担）</div>
+              <div className="card">
+                <div className="table-wrap">
+                  <table className="data">
+                    <thead><tr><th>返工单</th><th>原隔离单元</th><th>重做数量</th><th>原因</th><th>成本承担</th><th>状态</th><th></th></tr></thead>
+                    <tbody>
+                      {reworks.length === 0 && <tr><td colSpan={7} className="small muted">暂无返工单</td></tr>}
+                      {reworks.map((r) => (
+                        <tr key={r.id}>
+                          <td className="mono small">{r.rework_no}</td>
+                          <td className="small">{r.source_unit_no}</td>
+                          <td className="num">{r.redo_qty}</td>
+                          <td className="small" style={{ maxWidth: 240 }}>{r.reason}</td>
+                          <td className="small">{COST_BEARER_META[r.cost_bearer]}</td>
+                          <td><StatusBadge status={r.status} map={REWORK_STATUS_META} /></td>
+                          <td>
+                            {r.status === 'requested' && (
+                              <button className="btn btn-primary btn-sm" onClick={() => { setReworkTarget(r); setReworkNote('') }}>审批</button>
+                            )}
+                            {r.status !== 'requested' && r.decision_note && <span className="small muted">{r.decision_note}</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
           {tab === 'orders' && <AllOrders onOpen={openDetail} />}
         </>
       )}
@@ -318,6 +401,23 @@ export default function ServicePage() {
         <div className="field"><label>受理意见</label>
           <textarea className="input" value={cancelNote} onChange={(e) => setCancelNote(e.target.value)}
             placeholder="如：已确认未投产，同意取消；或：已上机生产，暂不支持取消" /></div>
+      </Modal>
+
+      <Modal open={!!reworkTarget} onClose={() => setReworkTarget(null)} title={reworkTarget ? `返工审批 · ${reworkTarget.rework_no}` : ''}
+        footer={<><button className="btn" onClick={() => setReworkTarget(null)}>取消</button>
+          <button className="btn btn-danger" disabled={reworkBusy} onClick={() => decideRework('reject')}>驳回</button>
+          <button className="btn btn-primary" disabled={reworkBusy} onClick={() => decideRework('approve')}>{reworkBusy ? '提交中…' : '批准并发返工许可'}</button></>}>
+        {reworkTarget && (
+          <div style={{ display: 'grid', gap: 10 }}>
+            <div className="small">原隔离单元：<b>{reworkTarget.source_unit_no}</b>（{reworkTarget.source_due_count} 份）</div>
+            <div className="small">允许重做数量：<b className="num">{reworkTarget.redo_qty}</b> 份（不超过隔离应交份）</div>
+            <div className="small">原因：{reworkTarget.reason}</div>
+            <div className="small">成本承担：{COST_BEARER_META[reworkTarget.cost_bearer]}</div>
+            <div className="field"><label>审批意见</label>
+              <textarea className="input" value={reworkNote} onChange={(e) => setReworkNote(e.target.value)}
+                placeholder="批准后系统按同订单同校样签发返工专用生产许可，车间领取补产；合格件抵原缺口" /></div>
+          </div>
+        )}
       </Modal>
 
       <OrderDetailModal detailId={detailId} detail={detail} onClose={() => { setDetailId(null); setDetail(null) }}

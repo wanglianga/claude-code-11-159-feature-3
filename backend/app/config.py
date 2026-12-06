@@ -26,13 +26,19 @@ MAX_ATTACHMENT_BYTES = int(os.getenv("PRINT_MAX_ATTACHMENT_BYTES", str(20 * 1024
 
 DEFAULT_QUOTE_VALID_DAYS = 7
 
-ROLES = ("customer", "service", "prepress", "workshop")
+ROLES = ("customer", "service", "prepress", "workshop", "qc", "delivery")
 ROLE_LABELS = {
     "customer": "客户",
     "service": "客服",
     "prepress": "印前",
     "workshop": "车间",
+    "qc": "质检员",
+    "delivery": "配送员",
 }
+
+# 质检单元生成策略（全系统唯一一套，开工前固定，失败后不可临时拆小）
+QC_UNIT_SIZE = int(os.getenv("PRINT_QC_UNIT_SIZE", "20"))  # 每单元连续应交份上限
+QC_SAMPLES_PER_UNIT = 2  # 每单元另加的带关联序号试样（固定两份）
 
 
 def ensure_dirs() -> None:

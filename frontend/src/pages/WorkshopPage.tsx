@@ -7,6 +7,7 @@ import {
 } from '../types'
 import { Badge, Empty, Loading, StatusBadge } from '../components/ui'
 import { Lightbox } from '../components/business'
+import WorkshopQcPanel from '../components/WorkshopQcPanel'
 
 const STATION_KEY = 'printshop_station'
 
@@ -223,6 +224,8 @@ export default function WorkshopPage() {
           </div>
         )}
       </div>
+
+      <WorkshopQcPanel />
 
       <Lightbox url={lightbox} onClose={() => setLightbox(null)} />
     </div>

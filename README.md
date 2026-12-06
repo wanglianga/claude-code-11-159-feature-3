@@ -2,10 +2,15 @@
 
 > 客户说“就按这个印”，必须对应**一份确定的文件、纸张和数量**。
 > 本项目实现了一条带严格状态机的定制印刷业务链：
-> **客户下单 → 客服整数分报价（含有效期）→ 客户接受后规格冻结 → 印前上传校样（新身份+内容摘要+字节校验）→ 内审与客户对同一当前版本双审 → 两方齐签生成一次性生产许可 → 车间争领一次并记录操作者/开工时刻 → 完工**，
-> 以及规格变更（停工/重审）、开工后取消受理、并发竞争、下载权限、重启续办等完整受理结果。
+> **客户下单 → 客服整数分报价（含有效期）→ 客户接受后规格冻结 → 印前上传校样（新身份+内容摘要+字节校验）→ 内审与客户对同一当前版本双审 → 两方齐签生成一次性生产许可 → 车间争领一次并记录操作者/开工时刻 → 连续序号登记产出（应交份 + 另加试样）→ 独立质检员按固定单元抽检放行/隔离 → 隔离返工补产与坏件报废闭合 → 配送只领已放行应交份**，
+> 以及规格变更（停工/重审）、开工后取消受理、并发竞争、下载权限、重启续办、配送后质量追查等完整受理结果。
+>
+> **质检与返工要点（本批新增）**：车间“印完 100 份”只是生产完成，质检未放行的箱子不能被配送当成可交货。
+> 系统在开工前用唯一一套固定策略（每单元最多 20 份连续应交份、另加 2 份带关联序号试样）写定全部质检单元，
+> 失败后不能临时拆小改称合格；试样独立计数、不占客户订购数量；质检四项固定检查任一不合格整单元隔离；
+> 质检员不能批准自己刚生产的单元，复核须另一名质检员且原意见永久保留；返工合格件只抵原应交缺口，坏件报废/返修闭合。
 
-技术栈：**React 18 + TypeScript + Vite**（四个完整业务页面 + 登录/身份切换）｜ **FastAPI + SQLite（显式事务）**｜ 本地受控附件目录（真实文件字节 + SHA-256）｜ Docker / Compose 一键启动。
+技术栈：**React 18 + TypeScript + Vite**（六个业务工作台页面 + 登录/身份切换）｜ **FastAPI + SQLite（显式事务）**｜ 本地受控附件目录（真实文件字节 + SHA-256）｜ Docker / Compose 一键启动。
 
 > 按题目要求，不实现拼版与专业 PDF 渲染；校样样例为可在浏览器直接预览的 PNG，并附简单附件清单与真实下载权限。
 
@@ -28,17 +33,18 @@
 │   │   ├── schemas.py / deps.py         # 请求模型 / 认证与角色依赖
 │   │   ├── errors.py / audit.py         # 业务错误 / 审计事件与角色待办派生
 │   │   ├── serializers.py               # 行→JSON、完整性报告、规格哈希
-│   │   ├── workflow.py                  # 全部业务状态机与事务（核心）
-│   │   ├── seed.py                      # 6 个演示账号 + 14 个覆盖全状态的订单与真实 PNG
-│   │   └── routers/                     # auth / orders / proofs / workshop / files
-│   ├── tests/                           # 32 个 pytest 用例（含并发线程竞争）
-│   └── scripts/demo_scenario.py         # 真实 HTTP 端到端时序/竞争/权限场景，产出时间线 JSON
+│   │   ├── workflow.py                  # 订单/报价/双审/许可/工单状态机与事务
+│   │   ├── qc.py                        # 质检单元/抽检/隔离/返工/报废/放行/配送/追查（本批核心）
+│   │   ├── seed.py                      # 9 个演示账号 + 覆盖全状态订单（含质检闭环/隔离待审批）与真实 PNG
+│   │   └── routers/                     # auth / orders / proofs / workshop / qc / files
+│   ├── tests/                           # 46 个 pytest 用例（含并发线程竞争、质检返工配送规则）
+│   └── scripts/demo_scenario.py         # 真实 HTTP 端到端时序/竞争/权限/质检返工场景，产出时间线 JSON
 └── frontend/
     ├── package.json / vite.config.ts / tsconfig.json
     └── src/
         ├── App.tsx / main.tsx / store.tsx / api.ts / types.ts / index.css
-        ├── components/（ui.tsx 通用控件、business.tsx 规格表单/报价行/校样详情/时间线/灯箱）
-        └── pages/（Login、CustomerPage、ServicePage、PrepressPage、WorkshopPage）
+        ├── components/（ui、business 规格表单/校样/时间线、qc 质检单元表/四项检查/对账卡、WorkshopQcPanel）
+        └── pages/（Login、CustomerPage、ServicePage、PrepressPage、WorkshopPage、QcPage、DeliveryPage）
 ```
 
 运行期数据默认在仓库 `data/`（SQLite `printshop.db`、`attachments/`、`scenario-timeline.json`、`.secret_key`）；
@@ -109,22 +115,30 @@ cd /workspace/159/frontend
 
 ## 4. 测试账号（密码均为 `demo1234`）
 
-登录页提供六张“一键切换身份”卡片；顶栏头像菜单也可随时切换演示身份（页面按用户 id 重新加载其权限与待办）。
+登录页提供九张“一键切换身份”卡片；顶栏头像菜单也可随时切换演示身份（页面按用户 id 重新加载其权限与待办）。
 
 | 用户名 | 姓名 | 角色 | 说明 / 演示重点 |
 | --- | --- | --- | --- |
-| `customer` | 王晓明 | 客户 | 14 个种子单的主要客户：待接受报价（含 1 个已过期报价）、待批校样、换稿失效历史、变更/取消 |
+| `customer` | 王晓明 | 客户 | 主要客户：待接受报价（含 1 个已过期报价）、待批校样、换稿失效历史、变更/取消、质检后数量对账 |
 | `customer2` | 李婉 | 客户 | 第二客户，用于验证**跨客户下载 403** 与自有订单 |
-| `service` | 林客服 | 客服 | 待报价队列、变更报价/驳回、取消受理（通过即停工旧工单） |
-| `prepress` | 陈印前 | 印前 | 上传校样、字节完整性、内审通过/退改、送客户（串行/并行两种节奏） |
-| `workshop` | 赵机长 | 车间（WS-01） | 可领许可、领取开工、完工；种子中持有进行中工单 |
+| `service` | 林客服 | 客服 | 待报价队列、变更/取消受理；**“交期与返工”页审批返工单、看数量看板** |
+| `prepress` | 陈印前 | 印前 | 上传校样、字节完整性、内审通过/退改、送客户（串行/并行） |
+| `workshop` | 赵机长 | 车间（WS-01） | 领许可开工、**连续序号登记产出/补交试样/发起返工/领返工许可**；持有进行中工单 |
 | `workshop2` | 孙岗 | 车间（WS-02） | 与 `workshop` 并发争领同一许可的“第二浏览器” |
+| `qc` | 周质检 | 质检员（QC-01） | **待检/隔离队列、四项检查办理、报废、追查闭合**；不能检自产单元 |
+| `qc2` | 吴复核 | 质检员（QC-02） | **复核岗**：复核须与初检不同人，原意见保留、失败记录不可覆盖 |
+| `delivery` | 郑配送 | 配送员（DLV-01） | **只看/只领已放行应交份**，待检隔离件不可交付 |
 
-种子数据覆盖：待报价、已报价待接受、过期报价、规格冻结、审批中（客户已查看未批准）、
-同名换稿导致旧批准失效（ORD-000006）、双审通过待领取（ORD-000001 等）、已开工工单、
-开工后变更已接受导致旧工单停工（ORD-000013）、开工后变更待报价（ORD-000007）、
-取消已受理（ORD-000008）、取消待受理（ORD-000010）、刚上传待内审（ORD-000011）、
-内审已过待送客户（ORD-000012）、客户二自有订单（ORD-000014）。
+> 生产（车间）与质检（qc/qc2）是两个独立角色：质检员不能批准自己刚生产的单元；
+> 客户对校样的批准也不能替代实物质检。种子含两名质检员以满足“复核须另一独立人”。
+
+种子数据除原 14 个覆盖报价/双审/变更/取消各状态的订单外，新增两条质检链路：
+
+- **质检闭环演示单（100 份 → 5 单元）**：前 3 单元随产试样合格放行、第 4 单元先“少试样”再补齐后放行、
+  配送先领首单元、末单元污损整单元隔离 20 份 → 返工申请/客服批准/领返工许可补产/质检合格抵缺口/原坏件报废/
+  配送补齐到 100，订单完结。
+- **隔离返工待审批单（40 份 → 2 单元）**：首单元放行、末单元“错签样（内容与签样不一致）”隔离，返工单已提交待客服审批，
+  供客服/质检/车间待办与“重复返工申请被拒”验证。
 
 ---
 
@@ -165,34 +179,68 @@ cd /workspace/159/frontend
 11. **真实请求与待办**：`audit_events` 记录每个动作（含操作者、角色、JSON 明细、UTC 毫秒时间），
     订单详情与各页面“流转记录”展示；`/api/auth/todos` 按角色从真实任务/申请状态派生待办（报价接受、客户审批、
     内审、待送客户、退改、变更报价、取消受理、可领许可、进行中/停工工单），不依赖按钮默认值制造取舍。
+12. **质检单元、隔离、返工与配送（本批核心，对应“印完≠可交”）**：
+    - **开工前固定唯一策略**：车间领取许可开工的同一事务内，`production_plans` + `qc_units` 一次性写定。
+      全系统只实现一套策略——每单元最多 **20 份**连续应交份（`PRINT_QC_UNIT_SIZE` 可配，但运行内固定）、
+      每单元另加 **2 份带关联序号试样**；末单元可小于 20。单元 = 同订单 + 同校样 + 同纸批的一段连续序号。
+      计划幂等且不可重算，质检失败后**不能临时拆小**或把原单元改称合格，所有质检/隔离/返工/放行都按这套单元追踪。
+    - **连续序号登记、试样不占订购**：应交份(`due`)与试样(`sample`)在 `produced_items` 内各自连续计号；
+      应交份断档报 `SEQ_GAP`；试样随单元最后一份一起完成，独立计数、不计入客户订购数量。
+      少试样时单元 `ready_for_qc=false`，质检返回 `409 SAMPLES_MISSING`，车间只能补足到 2 份（不能多占）。
+    - **四项固定检查与整单元隔离**：检查字段固定为**内容与签样一致 / 纸张 / 双面方向 / 污损**，
+      任一不合格整单元 `quarantined`、`released_qty=0`、应交份置 `defect`；必须记录照片或文字说明（否则 `400 EVIDENCE_REQUIRED`）。
+      检查记录只增不改：复核另起 `is_recheck=1` 记录并保留原意见/复核人，失败记录不能被原操作员删除或覆盖重录。
+    - **独立角色**：质检员(`qc`)与车间(`workshop`)是两个角色，`claimed_by_id==inspector` 时禁止质检（自产不能自批）；
+      复核必须由**另一名**质检员办理；客户对校样的批准不替代实物质检。
+    - **返工闭环**：返工单写明**原隔离单元、允许重做数量（≤隔离应交份）、原因、成本承担**；
+      客服批准后按同订单同校样签发一张 `permit_kind='rework'` 的返工专用许可，车间领取生成返工补产单元（指向原隔离单元）。
+      返工合格件质检通过后**只抵原应交缺口**（`released` 不超过订购），原坏件转**报废**或经客服批准**返修**，实物状态置 `closed` 闭合，
+      坏件与新好件不会被加成可交。同一隔离单元进行中的返工单重复申请返回 `409 REWORK_ALREADY_OPEN`。
+    - **配送只领已放行**：`/api/delivery/deliverable` 仅返回 `released_qty - 已领 > 0` 的单元；
+      待检/隔离/未检完单元领取返回 `409 UNIT_NOT_RELEASED`，**未检完不得提前交付**。
+      订单在客户订购数量全部由已放行份配送领走后才 `completed`（生产完工不再直接完结订单）。
+    - **配送后质量追查**：已被配送领走的单元若复核判不合格，无法撤回实物，自动开立 `quality_traces` 待闭合追查；
+      数量对账 `quality_summary` 给出订购/未投产/试样耗用/待检占用/隔离/报废/已放行/已实交/待交缺口，并校验
+      `released≤ordered`、`delivered≤released`、最终 `delivered==ordered`。
+    - **虚构规则声明**：两份试样是合同约定的抽检规则，系统不声称两份样本能统计证明全批无缺陷。
+    - **单元粒度对照（解释为何固定 20/单元）**：以 100 份、每分钟完成 20 份、试样随各单元最后一份完成为例——
+      若按 100 份成 1 个大单元：第 5 分钟才齐、只用 2 份试样，但末单元一旦发现污损要**整 100 份隔离**，前段合格品也被拖住；
+      若按连续 20 份成单元（本系统唯一策略）：第 1 分钟即可放行前 20 份、让合格品早离待检区，全单 5 个单元共 **10 份试样**，
+      末单元污损只隔离**最后 20 份**，显著缩小失败隔离范围。代价是试样与抽检次数更多。系统只实现 20 份这一套，
+      开工前写定后不得在失败后临时改切 100 份策略。
 
 ---
 
 ## 6. 验证方式与**实际执行结果**（本环境真实运行）
 
-### 6.1 后端自动化测试（32 个用例，全部通过）
+### 6.1 后端自动化测试（46 个用例，全部通过）
 
 ```bash
 cd /workspace/159/backend
 .venv/bin/python -m pytest tests/ -q
-# 结果：32 passed
+# 结果：46 passed
 ```
 
 覆盖：登录/角色隔离、参数校验、整数分报价与合计、接受冻结、过期/被取代报价、变更全流程与重复申请、
 取消受理、客户隔离；串行/并行合并、退改必填意见与 rework 待办、同名换稿新身份+旧批准失效+旧许可撤销、
 pending 请求撤回与迟到批准拒绝、**字节篡改/附件缺失阻止审批**、幂等上传、冻结前上传拦截；
 **两线程争领同一许可仅一个成功**、并发批准与换稿一致性、开工后上传拦截、变更接受后旧工单停工+新规格重审领取、
-开工后取消停机、完工；**跨客户下载 403 / 匿名 401 / query token 预览 / PNG 魔数与摘要头一致**；
-新连接与新 TestClient 持久化、六角色待办派生。
+开工后取消停机、**完工不再直接完结订单（须质检放行+配送领齐）**；**跨客户下载 403 / 匿名 401 / query token 预览 / PNG 魔数与摘要头一致**；
+新连接与新 TestClient 持久化、九角色待办派生。
 
-### 6.2 真实 HTTP 端到端场景脚本（22/22 断言通过）
+新增 `tests/test_qc_workflow.py`（14 个用例）专测质检/返工/配送：开工前固定单元且不可重生成、末单元可更小、
+**试样不占订购量**、少试样拦截与补足、角色分权、**自产不能自批**、任一固定字段不合格整单元隔离且必须留证、
+**复核另起记录保留原意见且须另一质检员**、配送前复核失败撤回放行、**配送后复核失败自动开质量追查**、
+返工合格件抵缺口+坏件报废不重复计可交、100 份末单元隔离的数字对账、未投产 vs 待检占用口径、各角色待办派生。
+
+### 6.2 真实 HTTP 端到端场景脚本（39/39 断言通过）
 
 先启动后端（第 3.1 节），然后：
 
 ```bash
 cd /workspace/159/backend
 .venv/bin/python scripts/demo_scenario.py http://127.0.0.1:8000
-# 产物：data/scenario-timeline.json（30 条真实时间线事件 + 22 条断言）
+# 产物：data/scenario-timeline.json（真实时间线事件 + 39 条断言，含 18 条质检/返工/配送断言）
 ```
 
 脚本对运行中的服务发真实请求，并用 **1 秒真实睡眠代表 1 个业务分钟（60 倍压缩）**，时间戳全部取自服务端记录：
@@ -208,24 +256,31 @@ cd /workspace/159/backend
   实测 **workshop2（孙岗）200 领取成功（WO-000012，含操作者与开工时刻），workshop 收到 409 ALREADY_CLAIMED 并带回胜者信息**。
 - **P1 下载权限**：本人 200 且字节为真实 PNG（`\x89PNG` 魔数）、`X-Content-SHA256` 与库内一致；
   跨客户 403、匿名 401、`?access_token=` 预览 200。
+- **QC 质检/隔离/返工/配送（60 份 → 3 单元，18 条断言全过）**：
+  开工即固定 3 个 20 份单元（各 2 试样）；单元 1 先少一试样被 `SAMPLES_MISSING` 拦截、补齐后放行；
+  车间账号自检 403、独立质检员放行；末单元“错签样（内容不符）”整单元隔离，隔离件配送 `UNIT_NOT_RELEASED` 被拒；
+  首次返工成功、重复返工 `REWORK_ALREADY_OPEN` 被拒；另一质检员复核另起记录且原意见保留；
+  客服批准签发返工许可→车间领取补产→质检合格抵缺口→原坏件报废闭合；可配送量恰为 60（坏件不计）；
+  最终数量对回 `ordered=released=delivered=60`、`scrapped=20`、缺口 0；配送领走后复核失败自动开立质量追查。
 
-### 6.3 前端构建与联调
+### 6.3 前端构建与接口联调
 
 ```bash
 cd /workspace/159/frontend
 /opt/node-22/bin/npm run build     # tsc --noEmit 严格类型检查 + vite build 成功
-# 产物 dist/index.html + assets/index-*.js (≈215 KB) + css (≈16 KB)
+# 产物 dist/index.html + assets/index-*.js (≈247 KB) + css (≈16.5 KB)
 ```
 
-构建后由 FastAPI 托管验证（实际 curl）：`GET /` 返回前端入口、`/assets/index-*.js` 200（223 KB）、
-`/api/health` 200、`/api/service/queues` 200（4 待报价 / 1 变更 / 1 取消）、`/docs` 与 `/openapi.json` 200。
+本批实际验证：`tsc --noEmit` 零类型错误、`vite build` 成功（45 个模块）；构建产物由 FastAPI 单端口托管，
+`GET /api/health` 返回 `frontend_dist` 指向本产物。对运行中的服务用真实登录令牌 curl 验证新角色接口：
 
-此外用 jsdom 加载**生产构建产物**并桥接真实后端做了运行时交互冒烟（10/10 通过、零控制台错误）：
-六个演示账号卡片均能登录并渲染对应工作台（客户/客服/印前/车间/车间二）；
-客户在 UI 上打开 ORD-000003 并点击“明确批准校样”→ 弹窗确认 → 后端合并放行并弹出“两方齐签”；
-印前在 ORD-000011 上完成“内审通过”并点击“送客户审阅”成功；客服切换变更队列正常；
-车间在看板点击“领取并开工”领取 ORD-000001 成功（记录操作者/工位/开工时刻）。
-（验证容器无系统 Chromium 依赖且非 root，故未做像素级浏览器截图；React 严格类型检查 + 生产构建 + 上述 DOM 交互冒烟共同覆盖前端运行时。）
+- 质检员 `GET /api/qc/queue` 正确返回待检/隔离单元；
+- 配送员 `GET /api/delivery/deliverable` 仅返回已放行且有余量的单元（隔离/待检单元不出现）；
+- 客服 `GET /api/service/quality-board` 返回进入质检订单的数量对账行（含未投产/待检占用/隔离/已放行/已交出/缺口）；
+- 越权访问（如车间调质检、质检员调配送、质检员调客服看板）均返回 403 `ROLE_FORBIDDEN`。
+
+> 验证容器无系统 Chromium，故未做像素级浏览器截图；前端以 React 严格类型检查 + 生产构建 +
+> FastAPI 静态托管 + 上述真实接口/端到端场景共同覆盖运行时。
 
 ### 6.4 重启续办实测
 
@@ -250,13 +305,27 @@ cd /workspace/159/frontend
   `POST /api/proofs/{id}/send-customer|view`、`POST /api/reviews/{taskId}/decide`
 - 车间：`GET /api/workshop/permits`、`POST /api/workshop/permits/{id}/claim`、
   `GET /api/workshop/work-orders`、`POST /api/workshop/work-orders/{id}/complete`
+- 质检/返工/配送（本批）：
+  - 产出与试样（车间）：`POST /api/workshop/units/{id}/produce`、`POST /api/workshop/units/{id}/samples`、
+    `GET /api/workshop/rework-permits`、`GET /api/workshop/reworks`
+  - 质检（qc/qc2）：`GET /api/qc/queue`、`POST /api/qc/units/{id}/inspect|recheck|dispose`、
+    `GET /api/qc/units/{id}/inspections`、`POST /api/qc/photos`
+  - 返工：`POST /api/qc/units/{id}/rework`（车间）、`GET /api/service/reworks`、
+    `POST /api/rework/{id}/decide`（客服）、`POST /api/rework-permits/{id}/claim`（车间）
+  - 数量与追查：`GET /api/qc/orders/{id}/units|summary|traces`、
+    `POST /api/qc/orders/{id}/traces`、`POST /api/qc/traces/{id}/close`、`GET /api/service/quality-board`
+  - 配送（delivery）：`GET /api/delivery/deliverable`、`POST /api/delivery/units/{id}/pick`
 - 文件：`GET /api/files/{id}/content?inline=1|download=1&access_token=`
 
 错误统一为 `{"error": {"code": "...", "message": "...", ...}}`，关键 code：
 `BAD_CREDENTIALS / UNAUTHORIZED / FORBIDDEN / ROLE_FORBIDDEN / VALIDATION_ERROR /
 QUOTE_EXPIRED / QUOTE_SUPERSEDED / ORDER_NOT_QUOTABLE / SPEC_NOT_FROZEN / CHANGE_ALREADY_OPEN /
 CANCEL_ALREADY_OPEN / FILE_INTEGRITY_FAILED / NOT_SENT_TO_CUSTOMER / REVIEW_NOT_PENDING /
-ACTIVE_WORK_ORDER / ALREADY_CLAIMED / SPEC_MISMATCH / ORDER_CANCELLED / IDEMPOTENCY_CONFLICT`。
+ACTIVE_WORK_ORDER / ALREADY_CLAIMED / SPEC_MISMATCH / ORDER_CANCELLED / IDEMPOTENCY_CONFLICT /
+SEQ_GAP / SAMPLES_MISSING / SAMPLES_COMPLETE / UNIT_NOT_PRODUCED / EVIDENCE_REQUIRED /
+UNIT_NOT_INSPECTABLE / UNIT_NOT_RELEASED / PICK_EXCEEDS_RELEASED / UNIT_NOT_QUARANTINED /
+REWORK_ALREADY_OPEN / REWORK_NOT_OPEN / REWORK_NOT_APPROVED / REDO_QTY_INVALID /
+NO_DEFECT_ITEMS / TRACE_CLOSED`。
 
 ---
 
@@ -270,4 +339,12 @@ ACTIVE_WORK_ORDER / ALREADY_CLAIMED / SPEC_MISMATCH / ORDER_CANCELLED / IDEMPOTE
 4. 切换 **赵机长（车间 WS-01）**：在看板领取许可并开工；可再开一个无痕窗口登录 **孙岗（WS-02）** 争领同一许可，看到 409 结果。
 5. 切换 **林客服**：处理 ORD-000010 取消受理（ORD-000010 尚在待报价）或 ORD-000007 的变更报价；
    接受变更后到车间页查看 ORD-000013/ORD-000007 的停工工单与重新放行流程。
-6. 运行 `scripts/demo_scenario.py` 可一键复现 7/5 分钟时序与全部竞争/权限断言，查看 `data/scenario-timeline.json`。
+6. **质检返工配送链路（本批主链路）**：
+   - 切 **赵机长（车间）**：在“质检生产”面板对单元点“登记产出（含试样）”，或先“仅产应交份”再“补交试样”；
+     对隔离单元点“发起返工”，客服批准后在“返工生产许可”区点“领取并补产”。
+   - 切 **周质检（qc）/ 吴复核（qc2）**：在待检队列对四项检查逐项勾选并填说明（可传缺陷照片）→ 任一不合格整单元隔离；
+     用另一质检员点“复核/纠错”，查看“检查记录”里原意见与复核记录并存；对坏件点“实物处置→报废”。
+   - 切 **林客服（客服）**：打开“交期与返工”页审批返工单，看数量看板（未投产/待检占用/隔离/已放行/已交出/缺口）。
+   - 切 **郑配送（配送）**：只看到已放行单元，按可领份数领取；待检/隔离单元不会出现，未检完无法提前交付。
+   - 种子“质检闭环演示·会员手册 100 份”可直接看到末单元污损→返工→报废→配送补齐 100 的完整闭环。
+7. 运行 `scripts/demo_scenario.py` 可一键复现 7/5 分钟时序、竞争/权限断言与质检返工配送全链路（39 条断言），查看 `data/scenario-timeline.json`。

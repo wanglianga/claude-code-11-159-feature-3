@@ -165,6 +165,55 @@ class ScenarioClient:
     def order(self, who: str, oid: int) -> dict:
         return self.http.get(f"/api/orders/{oid}", headers=self.h(who)).json()
 
+    # ---- 质检 / 返工 / 配送辅助 ----
+    def produce(self, who: str, unit_id: int, include_samples: bool = True) -> httpx.Response:
+        return self.http.post(f"/api/workshop/units/{unit_id}/produce",
+                              headers=self.h(who), json={"include_samples": include_samples})
+
+    def supply_samples(self, who: str, unit_id: int, count: int) -> httpx.Response:
+        return self.http.post(f"/api/workshop/units/{unit_id}/samples",
+                              headers=self.h(who), json={"count": count})
+
+    def inspect(self, who: str, unit_id: int, checks: dict, note: str) -> httpx.Response:
+        return self.http.post(f"/api/qc/units/{unit_id}/inspect",
+                              headers=self.h(who), json={"checks": checks, "note": note})
+
+    def recheck(self, who: str, unit_id: int, checks: dict, note: str) -> httpx.Response:
+        return self.http.post(f"/api/qc/units/{unit_id}/recheck",
+                              headers=self.h(who), json={"checks": checks, "note": note})
+
+    def units(self, who: str, oid: int) -> list[dict]:
+        return self.http.get(f"/api/qc/orders/{oid}/units", headers=self.h(who)).json()["units"]
+
+    def summary(self, who: str, oid: int) -> dict:
+        return self.http.get(f"/api/qc/orders/{oid}/summary", headers=self.h(who)).json()
+
+    def create_rework(self, who: str, unit_id: int, reason: str, cost: str = "workshop") -> httpx.Response:
+        return self.http.post(f"/api/qc/units/{unit_id}/rework",
+                              headers=self.h(who), json={"reason": reason, "cost_bearer": cost})
+
+    def decide_rework(self, who: str, rework_id: int, decision: str, note: str) -> httpx.Response:
+        return self.http.post(f"/api/rework/{rework_id}/decide",
+                              headers=self.h(who), json={"decision": decision, "note": note})
+
+    def claim_rework(self, who: str, permit_id: int) -> httpx.Response:
+        return self.http.post(f"/api/rework-permits/{permit_id}/claim",
+                              headers=self.h(who), json={"station": "WS-01"})
+
+    def dispose(self, who: str, unit_id: int, action: str, note: str) -> httpx.Response:
+        return self.http.post(f"/api/qc/units/{unit_id}/dispose",
+                              headers=self.h(who), json={"action": action, "note": note})
+
+    def deliverable(self, who: str) -> list[dict]:
+        return self.http.get("/api/delivery/deliverable", headers=self.h(who)).json()["units"]
+
+    def pick(self, who: str, unit_id: int, qty: int, note: str = "配送") -> httpx.Response:
+        return self.http.post(f"/api/delivery/units/{unit_id}/pick",
+                              headers=self.h(who), json={"qty": qty, "note": note})
+
+    def traces(self, who: str, oid: int) -> list[dict]:
+        return self.http.get(f"/api/qc/orders/{oid}/traces", headers=self.h(who)).json()["traces"]
+
 
 def run_serial(cli: ScenarioClient) -> dict:
     print("\n=== S1 串行：内审2分钟 → 送客户 → 客户5分钟 → 齐签（逻辑7分钟）===")
@@ -429,6 +478,104 @@ def run_download_check(cli: ScenarioClient) -> dict:
     return {"file_id": fid}
 
 
+def run_qc_rework_delivery(cli: ScenarioClient) -> dict:
+    print("\n=== QC 质检/隔离/返工/配送：错签样更正、少试样、重复返工、复核失败、配送后追查 ===")
+    t0 = time.monotonic()
+    all_ok = {"check_content": True, "check_paper": True, "check_duplex": True, "check_soil": True}
+    order = cli.create_order("customer", "场景QC-质检返工配送", qty=60)
+    oid = order["id"]
+    cli.quote_accept("customer", "service", oid)
+    p = cli.upload("", "prepress", oid, png("qc.png", "V1-QC", (6, 95, 70)), "QC校样.png")
+    cli.send("prepress", p["id"])
+    cli.decide("prepress", p["tasks"]["internal"]["id"], "approve", "内审通过")
+    r = cli.decide("customer", p["tasks"]["customer"]["id"], "approve", "客户批准")
+    permit_id = r.json()["permit"]["id"]
+    cli.http.post(f"/api/workshop/permits/{permit_id}/claim", headers=cli.h("workshop"), json={"station": "WS-01"})
+    units = cli.units("workshop", oid)
+    log("QC", "开工即固定单元（20/单元，共 3 单元，各 2 试样）", "system", "qc_plan_fixed", code=200,
+        payload={"unit_count": len(units), "seq": [[u["seq_from"], u["seq_to"]] for u in units]},
+        logical_minute=0.0, wall_elapsed=time.monotonic() - t0)
+    check("QC 60 份固定为 3 个单元", len(units) == 3 and [u["due_count"] for u in units] == [20, 20, 20])
+
+    # 单元1：少一试样 → 质检被拒 → 补齐后放行
+    u1 = units[0]
+    cli.produce("workshop", u1["id"], include_samples=False)
+    cli.supply_samples("workshop", u1["id"], 1)  # 只补 1 份，仍缺 1
+    r = cli.inspect("qc", u1["id"], all_ok, "试样未齐应被拒")
+    log("QC", "少一试样时质检被拒", "qc", "inspect_blocked", code=r.status_code,
+        note=r.json().get("error", {}).get("code", ""), logical_minute=1.0)
+    check("QC 少试样不能质检", r.status_code == 409 and r.json()["error"]["code"] == "SAMPLES_MISSING")
+    cli.supply_samples("workshop", u1["id"], 1)
+    r = cli.inspect("qc", u1["id"], all_ok, "补齐两份试样后合格")
+    check("QC 补齐试样后放行", r.status_code == 200 and r.json()["unit"]["status"] == "passed")
+
+    # 单元2：质检员不能自产自批（用车间账号应 403）
+    u2 = units[1]
+    cli.produce("workshop", u2["id"])
+    r = cli.inspect("workshop", u2["id"], all_ok, "车间试图自检")
+    check("QC 车间角色不能质检(403)", r.status_code == 403)
+    r = cli.inspect("qc", u2["id"], all_ok, "独立质检员合格放行")
+    check("QC 独立质检员放行", r.status_code == 200)
+
+    # 单元3：错签样（内容与签样不一致）→ 整单元隔离 20
+    u3 = units[2]
+    cli.produce("workshop", u3["id"])
+    bad = {**all_ok, "check_content": False}
+    r = cli.inspect("qc2", u3["id"], bad, "发现错签样，内容与签样不一致，整单元隔离")
+    log("QC", "末单元错签样整单元隔离", "qc2", "qc_quarantined", code=r.status_code,
+        payload={"unit": u3["unit_no"], "quarantined": 20}, logical_minute=3.0)
+    check("QC 错签样整单元隔离", r.status_code == 200 and r.json()["unit"]["status"] == "quarantined")
+
+    # 隔离件不能配送；重复返工申请第二次被拒
+    r = cli.pick("delivery", u3["id"], 1)
+    check("QC 隔离件配送被拒", r.status_code == 409 and r.json()["error"]["code"] == "UNIT_NOT_RELEASED")
+    r1 = cli.create_rework("workshop", u3["id"], "错签样内容不符，返工 20 份")
+    check("QC 首次返工申请成功", r1.status_code == 200)
+    r2 = cli.create_rework("workshop", u3["id"], "重复返工申请")
+    log("QC", "重复返工申请被拒", "workshop", "rework_duplicate", code=r2.status_code,
+        note=r2.json().get("error", {}).get("code", ""))
+    check("QC 重复返工申请被拒", r2.status_code == 409 and r2.json()["error"]["code"] == "REWORK_ALREADY_OPEN")
+
+    # 复核失败（另一质检员）：隔离维持，原记录保留不被覆盖
+    r = cli.recheck("qc", u3["id"], {**all_ok, "check_content": False}, "复核确认内容仍不符")
+    recs = cli.http.get(f"/api/qc/units/{u3['id']}/inspections", headers=cli.h("qc")).json()["inspections"]
+    check("QC 复核另起记录且原意见保留", r.status_code == 200 and len(recs) == 2
+          and recs[0]["is_recheck"] is False and recs[1]["is_recheck"] is True)
+
+    # 客服批准 → 车间领返工许可补产 → 质检合格抵缺口 → 原坏件报废
+    rework_id = r1.json()["rework"]["id"]
+    dec = cli.decide_rework("service", rework_id, "approve", "同意返工，车间承担成本")
+    check("QC 客服批准返工并签发新许可", dec.status_code == 200 and dec.json()["rework"]["new_permit_id"])
+    new_permit = dec.json()["rework"]["new_permit_id"]
+    claim = cli.claim_rework("workshop", new_permit)
+    check("QC 车间领取返工许可", claim.status_code == 200)
+    ru = claim.json()["unit"]
+    cli.produce("workshop", ru["id"])
+    r = cli.inspect("qc", ru["id"], all_ok, "返工合格件，抵原应交缺口")
+    check("QC 返工合格件放行", r.status_code == 200 and r.json()["unit"]["released_qty"] == 20)
+    r = cli.dispose("qc", u3["id"], "scrap", "错签样 20 份转报废，实物闭合")
+    check("QC 原坏件报废闭合", r.status_code == 200 and r.json()["unit"]["status"] == "closed")
+
+    # 配送：只领已放行份；领走后复核失败 → 自动开质量追查
+    deliverable = cli.deliverable("delivery")
+    mine = [d for d in deliverable if d["order_id"] == oid]
+    check("QC 可配送量恰为订购 60（坏件不计）", sum(d["pickable_qty"] for d in mine) == 60)
+    for d in mine:
+        cli.pick("delivery", d["id"], d["pickable_qty"])
+    s = cli.summary("service", oid)
+    log("QC", "数量对账", "system", "reconcile", code=200, payload={
+        "ordered": s["ordered_qty"], "sample_used": s["sample_used"], "released": s["released_qty"],
+        "delivered": s["delivered_qty"], "scrapped": s["scrapped_qty"], "gap": s["open_delivery_gap"]})
+    check("QC 数量对回订购与实交",
+          s["ordered_qty"] == 60 and s["delivered_qty"] == 60 and s["released_qty"] == 60
+          and s["scrapped_qty"] == 20 and s["open_delivery_gap"] == 0 and s["fully_delivered"] is True)
+    # 配送领走后对单元1复核失败 → 质量追查
+    r = cli.recheck("qc2", u1["id"], {**all_ok, "check_soil": False}, "客户反馈污损，配送后追查")
+    traces = cli.traces("service", oid)
+    check("QC 配送后复核失败自动开追查", r.status_code == 200 and any(t["status"] == "open" for t in traces))
+    return {"order_id": oid, "summary": s, "trace_count": len(traces)}
+
+
 def main() -> int:
     print(f"场景脚本目标服务：{BASE_URL}（时间压缩：{SCALE_SECONDS_PER_LOGICAL_MINUTE} 秒 ≈ 1 业务分钟）")
     cli = ScenarioClient()
@@ -436,9 +583,10 @@ def main() -> int:
         health = cli.http.get("/api/health")
         health.raise_for_status()
         print("健康检查：", health.json())
-        for u in ("customer", "customer2", "service", "prepress", "workshop", "workshop2"):
+        for u in ("customer", "customer2", "service", "prepress", "workshop", "workshop2",
+                  "qc", "qc2", "delivery"):
             cli.login(u)
-        print("六个演示账号登录完成")
+        print("九个演示账号登录完成")
 
         s1 = run_serial(cli)
         s2 = run_parallel(cli)
@@ -446,6 +594,7 @@ def main() -> int:
         s3b = run_typo_case(cli, customer_approved_old=False)
         race = run_race(cli)
         dl = run_download_check(cli)
+        qc = run_qc_rework_delivery(cli)
     except Exception as exc:  # noqa: BLE001
         print(f"\n场景执行异常：{type(exc).__name__}: {exc}")
         out = config.DATA_DIR / "scenario-timeline.json"
@@ -463,7 +612,7 @@ def main() -> int:
             "S1_serial_total_logical_min": round(s1["serial_total_s"] / SCALE_SECONDS_PER_LOGICAL_MINUTE, 2),
             "S2_parallel_total_logical_min": round(s2["parallel_total_s"] / SCALE_SECONDS_PER_LOGICAL_MINUTE, 2),
             "S3A": s3a, "S3B": s3b, "R1": {"permit_id": race["permit_id"], "results": race["results"]},
-            "P1": dl,
+            "P1": dl, "QC": qc,
         },
         "timeline": TIMELINE,
         "assertions": ASSERTIONS,

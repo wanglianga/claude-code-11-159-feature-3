@@ -25,6 +25,9 @@ USERS = [
     ("prepress", "陈印前", "prepress", None, "印前·陈默"),
     ("workshop", "赵机长", "workshop", "WS-01", "车间·赵机长（一号机台）"),
     ("workshop2", "孙岗", "workshop", "WS-02", "车间·孙岗（二号机台）"),
+    ("qc", "周质检", "qc", "QC-01", "质检员·周谨（独立质检岗）"),
+    ("qc2", "吴复核", "qc", "QC-02", "质检员·吴慎（复核岗）"),
+    ("delivery", "郑配送", "delivery", "DLV-01", "配送员·郑达"),
 ]
 
 PAPERS = {
@@ -68,7 +71,8 @@ def seed_demo_data(conn=None) -> bool:
                 (username, salt, ph, display, role, station),
             )
         users = {u: query_one(conn, "SELECT * FROM users WHERE username=?", (u,)) for u in
-                 ["customer", "customer2", "service", "prepress", "workshop", "workshop2"]}
+                 ["customer", "customer2", "service", "prepress", "workshop", "workshop2",
+                  "qc", "qc2", "delivery"]}
         cust = users["customer"]
         cust2 = users["customer2"]
         svc = users["service"]
@@ -304,6 +308,84 @@ def seed_demo_data(conn=None) -> bool:
                                     proof_name="蓝湾菜单-v1.png", proof_mime="image/png",
                                     attachments=atts("菜单"), idem_key=None, idem_fingerprint="")
         full_approve(p201, cust2, c_note="菜单内容确认")
+
+        # ---- 质检/返工/配送演示（固定 20 份/单元，每单元 2 份关联序号试样） ----
+        qc1 = users["qc"]
+        qc2 = users["qc2"]
+        dlv = users["delivery"]
+        qc_flow = workflow.qc_flow
+        all_pass = {"check_content": True, "check_paper": True, "check_duplex": True, "check_soil": True}
+
+        def claim_first_work_order(order_id: int):
+            pm = next(pm for pm in workflow.list_claimable_permits(conn) if pm["order_id"] == order_id)
+            res = workflow.claim_permit(conn, ws, pm["id"], "WS-01")
+            return res["work_order"]
+
+        # ORD-A：100 份 → 5 个单元，完整走 生产→质检→（末单元污损隔离）→返工补产→报废→放行→配送
+        oq = make_order(cust, title="质检闭环演示·会员手册 100 份", paper=PAPERS["coated"], size_label="A4",
+                        size_mm="210x297mm", sides="double", qty=100, days=9)
+        qq = quote(oq["id"], [{"name": "手册印刷 100 份", "amount_fen": 80000}])
+        accept(qq["id"])
+        pq = workflow.upload_proof(conn, pp, order_id=oq["id"],
+                                   proof_bytes=png_for(oq["order_no"], "QC LOOP MANUAL", "V1",
+                                                       ["A4 DOUBLE SIDE", "QTY 100", "UNIT 20", "2 SAMPLES/UNIT"],
+                                                       (17, 124, 90)),
+                                   proof_name="质检闭环校样.png", proof_mime="image/png",
+                                   attachments=atts("质检闭环"), idem_key=None, idem_fingerprint="")
+        full_approve(pq, cust)
+        woq = claim_first_work_order(oq["id"])
+        units = qc_flow.list_work_order_units(conn, woq["id"])
+        # 前 3 个单元：随产试样 + 质检合格放行
+        for u in units[:3]:
+            qc_flow.produce_unit(conn, ws, u["id"])
+            qc_flow.inspect_unit(conn, qc1, u["id"], all_pass, "四项检查均合格，随单元两份试样核对一致")
+        # 第 4 单元：先只产应交份（制造“少试样/待补试样”），补齐后才允许质检
+        u4 = units[3]
+        qc_flow.produce_unit(conn, ws, u4["id"], include_samples=False)
+        qc_flow.supply_unit_samples(conn, ws, u4["id"], 2)
+        qc_flow.inspect_unit(conn, qc2, u4["id"], all_pass, "补交两份关联序号试样后质检合格")
+        # 配送先领走第 1 单元（仅已放行份可领）
+        qc_flow.pick_delivery(conn, dlv, units[0]["id"], units[0]["due_count"], "首批 20 份配送")
+        # 第 5（末）单元：质检发现污损 → 整单元隔离 20 份
+        u5 = units[4]
+        qc_flow.produce_unit(conn, ws, u5["id"])
+        qc_flow.inspect_unit(conn, qc1, u5["id"],
+                             {"check_content": True, "check_paper": True, "check_duplex": True, "check_soil": False},
+                             "末单元抽检发现背面污渍，整单元隔离并记录")
+        # 车间发起返工 → 客服批准 → 车间领返工许可补产 20 → 质检合格抵缺口
+        rw = qc_flow.create_rework(conn, ws, u5["id"], "末单元背面污损，申请返工补印 20 份", None, "workshop")
+        rw = qc_flow.decide_rework(conn, svc, rw["id"], "approve", "同意返工，成本由车间承担")
+        rwclaim = qc_flow.claim_rework_permit(conn, ws, rw["new_permit_id"], "WS-01")
+        ru = rwclaim["unit"]
+        qc_flow.produce_unit(conn, ws, ru["id"])
+        qc_flow.inspect_unit(conn, qc2, ru["id"], all_pass, "返工补产件四项合格，抵原应交缺口")
+        # 原坏件实物闭合：报废
+        qc_flow.dispose_defects(conn, qc1, u5["id"], "scrap", "隔离的 20 份污损件转报废，实物入库登记")
+        # 配送领走其余已放行份（含返工合格件），数量对回 100
+        for u in units[1:4]:
+            qc_flow.pick_delivery(conn, dlv, u["id"], u["due_count"], "续批配送")
+        qc_flow.pick_delivery(conn, dlv, ru["id"], ru["due_count"], "返工合格件配送，补齐缺口")
+
+        # ORD-B：40 份 → 2 单元；末单元隔离、返工申请已提交待客服审批（客服/质检待办演示）
+        ob = make_order(cust, title="隔离返工待审批·折页 40 份", paper=PAPERS["matte"], size_label="A5",
+                        size_mm="148x210mm", sides="double", qty=40, days=11)
+        qb = quote(ob["id"], [{"name": "折页 40 份", "amount_fen": 36000}])
+        accept(qb["id"])
+        pb = workflow.upload_proof(conn, pp, order_id=ob["id"],
+                                   proof_bytes=png_for(ob["order_no"], "QUARANTINE LEAFLET", "V1",
+                                                       ["A5 DOUBLE SIDE", "QTY 40", "UNIT 20"], (200, 90, 30)),
+                                   proof_name="隔离演示校样.png", proof_mime="image/png",
+                                   attachments=atts("隔离演示"), idem_key=None, idem_fingerprint="")
+        full_approve(pb, cust)
+        wob = claim_first_work_order(ob["id"])
+        bunits = qc_flow.list_work_order_units(conn, wob["id"])
+        qc_flow.produce_unit(conn, ws, bunits[0]["id"])
+        qc_flow.inspect_unit(conn, qc1, bunits[0]["id"], all_pass, "首单元合格放行")
+        qc_flow.produce_unit(conn, ws, bunits[1]["id"])
+        qc_flow.inspect_unit(conn, qc2, bunits[1]["id"],
+                             {"check_content": False, "check_paper": True, "check_duplex": True, "check_soil": True},
+                             "内容与签样不一致（错签样），整单元隔离")
+        qc_flow.create_rework(conn, ws, bunits[1]["id"], "错签样导致内容不符，申请返工 20 份", None, "workshop")
 
         return True
     finally:

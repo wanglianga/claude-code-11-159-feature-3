@@ -323,3 +323,29 @@ table.data tr:last-child td { border-bottom: none; }
   .stat-grid { grid-template-columns: 1fr 1fr; }
   .topbar .brand-name { display: none; }
 }
+
+/* ---- 质检四项检查 ---- */
+.check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+.check-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: #fff;
+  cursor: pointer;
+  font-size: 13px;
+}
+.check-pill input { width: 16px; height: 16px; }
+.check-pill span { flex: 1; font-weight: 600; color: var(--ink-1); }
+.check-pill b { font-size: 12px; }
+.check-pill.ok { border-color: var(--green); background: var(--green-soft); }
+.check-pill.ok b { color: var(--green); }
+.check-pill.bad { border-color: var(--red); background: var(--red-soft); }
+.check-pill.bad b { color: var(--red); }
+.check-pill:has(input:disabled) { opacity: .85; cursor: default; }

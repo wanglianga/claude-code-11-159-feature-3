@@ -49,7 +49,7 @@ export default function LoginPage() {
         <div className="login-card">
           <div className="card card-pad">
             <h2 style={{ fontSize: 20 }}>登录 / 切换演示身份</h2>
-            <div className="card-sub mt-8">六个演示账号密码均为 <code>demo1234</code>，点击卡片一键进入对应工作台</div>
+            <div className="card-sub mt-8">九个演示账号密码均为 <code>demo1234</code>，点击卡片一键进入对应工作台（含质检员×2、配送员）</div>
 
             <div className="demo-accounts">
               {DEMO_ACCOUNTS.map((a) => (

@@ -216,5 +216,127 @@ def todos_for_user(conn: sqlite3.Connection, user: dict[str, Any]) -> list[dict[
             todos.append(_todo("work_stopped", f"已停工工单 {wo['wo_no']}：{wo['stop_reason'][:40]}",
                                order_id=wo["order_id"], order_no=wo["order_no"], ref_id=wo["id"], ref_type="work_order",
                                detail=wo["stop_reason"], created_at=wo["stopped_at"]))
+        # 车间待补试样：应交份已登记但试样未齐的单元
+        for u in query_all(
+            conn,
+            """SELECT u.*, o.order_no FROM qc_units u JOIN orders o ON o.id=u.order_id
+               WHERE u.status IN ('waiting','inspecting')""",
+        ):
+            sample_have = query_one(
+                conn,
+                "SELECT COUNT(*) AS c FROM produced_items WHERE unit_id=? AND item_kind='sample'",
+                (u["id"],),
+            )["c"]
+            due_have = query_one(
+                conn,
+                "SELECT COUNT(*) AS c FROM produced_items WHERE unit_id=? AND item_kind='due'",
+                (u["id"],),
+            )["c"]
+            if due_have >= u["due_count"] and sample_have < u["sample_count"]:
+                todos.append(_todo(
+                    "sample_due",
+                    f"待补试样：{u['unit_no']} 缺 {u['sample_count'] - sample_have} 份关联序号试样",
+                    order_id=u["order_id"], order_no=u["order_no"], ref_id=u["id"], ref_type="qc_unit",
+                    detail=f"应交份已登记 {due_have}/{u['due_count']}，试样 {sample_have}/{u['sample_count']}",
+                    created_at=u["updated_at"],
+                ))
+        # 车间被隔离、待发起返工的单元
+        for u in query_all(
+            conn,
+            """SELECT u.*, o.order_no FROM qc_units u JOIN orders o ON o.id=u.order_id
+               WHERE u.status='quarantined' AND u.rework_of_unit_id IS NULL""",
+        ):
+            open_rw = query_one(
+                conn,
+                "SELECT id FROM rework_orders WHERE source_unit_id=? AND status IN ('requested','approved','claimed')",
+                (u["id"],),
+            )
+            if not open_rw:
+                todos.append(_todo(
+                    "rework_request_due", f"隔离单元待返工申请：{u['unit_no']}（{u['due_count']} 份）",
+                    order_id=u["order_id"], order_no=u["order_no"], ref_id=u["id"], ref_type="qc_unit",
+                    detail="整单元质检不合格已隔离，需发起返工单", created_at=u["updated_at"],
+                ))
+        # 已批准、待车间领取的返工许可
+        for rw in query_all(conn, "SELECT * FROM rework_orders WHERE status='approved' ORDER BY id"):
+            o = query_one(conn, "SELECT order_no FROM orders WHERE id=?", (rw["order_id"],))
+            todos.append(_todo(
+                "rework_claim_due", f"返工许可待领取：{rw['rework_no']}（重做 {rw['redo_qty']} 份）",
+                order_id=rw["order_id"], order_no=o["order_no"] if o else "", ref_id=rw["new_permit_id"],
+                ref_type="rework_permit", detail=rw["reason"][:80], created_at=rw["decided_at"],
+            ))
+
+    elif role == "qc":
+        # 待检：应交份与试样齐备、尚未质检的单元
+        for u in query_all(
+            conn,
+            """SELECT u.*, o.order_no, o.title FROM qc_units u JOIN orders o ON o.id=u.order_id
+               WHERE u.status IN ('waiting','inspecting') ORDER BY u.order_id, u.seq_index""",
+        ):
+            sample_have = query_one(
+                conn,
+                "SELECT COUNT(*) AS c FROM produced_items WHERE unit_id=? AND item_kind='sample'",
+                (u["id"],),
+            )["c"]
+            due_have = query_one(
+                conn,
+                "SELECT COUNT(*) AS c FROM produced_items WHERE unit_id=? AND item_kind='due'",
+                (u["id"],),
+            )["c"]
+            if due_have >= u["due_count"] and sample_have >= u["sample_count"]:
+                todos.append(_todo(
+                    "qc_inspect_due", f"待质检：{u['unit_no']}（{u['due_count']} 应交份 + {sample_have} 试样）",
+                    order_id=u["order_id"], order_no=u["order_no"], ref_id=u["id"], ref_type="qc_unit",
+                    detail=f"{u['paper_batch']} · 序号 {u['seq_from']}-{u['seq_to']}", created_at=u["updated_at"],
+                ))
+        # 隔离队列
+        for u in query_all(
+            conn,
+            """SELECT u.*, o.order_no FROM qc_units u JOIN orders o ON o.id=u.order_id
+               WHERE u.status='quarantined' ORDER BY u.updated_at DESC""",
+        ):
+            todos.append(_todo(
+                "qc_quarantined", f"隔离单元：{u['unit_no']}（{u['due_count']} 份，待返工/处置）",
+                order_id=u["order_id"], order_no=u["order_no"], ref_id=u["id"], ref_type="qc_unit",
+                detail="整单元不合格已隔离", created_at=u["updated_at"],
+            ))
+        # 待闭合的质量追查
+        for tr in query_all(conn, "SELECT * FROM quality_traces WHERE status='open' ORDER BY id"):
+            o = query_one(conn, "SELECT order_no FROM orders WHERE id=?", (tr["order_id"],))
+            todos.append(_todo(
+                "trace_due", f"质量追查待闭合：{tr['reason'][:30]}",
+                order_id=tr["order_id"], order_no=o["order_no"] if o else "", ref_id=tr["id"],
+                ref_type="quality_trace", detail=tr["reason"], created_at=tr["created_at"],
+            ))
+
+    elif role == "delivery":
+        # 配送只看待领取的已放行应交份
+        for u in query_all(
+            conn,
+            """SELECT u.*, o.order_no FROM qc_units u JOIN orders o ON o.id=u.order_id
+               WHERE u.status='passed' AND u.released_qty>0 ORDER BY u.order_id, u.seq_index""",
+        ):
+            picked = query_one(
+                conn, "SELECT COALESCE(SUM(picked_qty),0) AS s FROM delivery_picks WHERE unit_id=?",
+                (u["id"],),
+            )["s"]
+            remaining = int(u["released_qty"]) - int(picked)
+            if remaining > 0:
+                todos.append(_todo(
+                    "delivery_due", f"可交付已放行份：{u['unit_no']} 剩 {remaining} 份",
+                    order_id=u["order_id"], order_no=u["order_no"], ref_id=u["id"], ref_type="qc_unit",
+                    detail=f"已放行 {u['released_qty']}，已领 {picked}", created_at=u["updated_at"],
+                ))
+
+    if role == "service":
+        # 客服额外待办：待审批返工单
+        for rw in query_all(conn, "SELECT * FROM rework_orders WHERE status='requested' ORDER BY id"):
+            o = query_one(conn, "SELECT order_no FROM orders WHERE id=?", (rw["order_id"],))
+            todos.append(_todo(
+                "rework_decide_due",
+                f"返工申请待审批：{rw['rework_no']}（{rw['redo_qty']} 份，成本 {rw['cost_bearer']}）",
+                order_id=rw["order_id"], order_no=o["order_no"] if o else "", ref_id=rw["id"],
+                ref_type="rework_order", detail=rw["reason"][:100], created_at=rw["requested_at"],
+            ))
 
     return todos

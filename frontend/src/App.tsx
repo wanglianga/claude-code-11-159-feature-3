@@ -7,9 +7,12 @@ import CustomerPage from './pages/CustomerPage'
 import ServicePage from './pages/ServicePage'
 import PrepressPage from './pages/PrepressPage'
 import WorkshopPage from './pages/WorkshopPage'
+import QcPage from './pages/QcPage'
+import DeliveryPage from './pages/DeliveryPage'
 
 const AVATAR_COLORS: Record<string, string> = {
   customer: '#2563eb', service: '#7c3aed', prepress: '#0d9488', workshop: '#d97706',
+  qc: '#0891b2', delivery: '#65a30d',
 }
 
 function TopBar() {
@@ -99,6 +102,8 @@ export default function App() {
           {user.role === 'service' && <ServicePage key={`svc-${user.id}`} />}
           {user.role === 'prepress' && <PrepressPage key={`pp-${user.id}`} />}
           {user.role === 'workshop' && <WorkshopPage key={`ws-${user.id}`} />}
+          {user.role === 'qc' && <QcPage key={`qc-${user.id}`} />}
+          {user.role === 'delivery' && <DeliveryPage key={`dlv-${user.id}`} />}
         </main>
       )}
       <ToastStack />

@@ -42,7 +42,8 @@ def test_data_persists_across_new_connections_and_client(client, tokens):
 
 
 def test_seed_accounts_and_todos_available(client, tokens):
-    for role in ("customer", "customer2", "service", "prepress", "workshop", "workshop2"):
+    for role in ("customer", "customer2", "service", "prepress", "workshop", "workshop2",
+                 "qc", "qc2", "delivery"):
         r = client.get("/api/auth/todos", headers=auth(tokens[role]))
         assert r.status_code == 200
         assert isinstance(r.json()["todos"], list)
@@ -62,3 +63,9 @@ def test_seed_accounts_and_todos_available(client, tokens):
 
     ws_todos = client.get("/api/auth/todos", headers=auth(tokens["workshop"])).json()["todos"]
     assert "claim_due" in {t["kind"] for t in ws_todos}
+
+    # 新增独立角色也能取待办（质检/配送/复核岗）
+    qc_todos = client.get("/api/auth/todos", headers=auth(tokens["qc"])).json()["todos"]
+    assert isinstance(qc_todos, list)
+    dlv_todos = client.get("/api/auth/todos", headers=auth(tokens["delivery"])).json()["todos"]
+    assert isinstance(dlv_todos, list)

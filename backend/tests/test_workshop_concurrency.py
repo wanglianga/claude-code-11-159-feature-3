@@ -257,8 +257,8 @@ def test_cancel_after_claim_stops_work_and_blocks_reviews(client, tokens):
 
 
 def test_workshop_complete_marks_order_completed(client, tokens):
-    ctx = None
-    order = create_order(client, tokens["customer"])
+    """新规则：生产完工 ≠ 可交付；全部已放行应交份被配送领走后订单才完结。"""
+    order = create_order(client, tokens["customer"], quantity=40)
     q = quote_order(client, tokens["service"], order["id"])
     accept_quote(client, tokens["customer"], q["id"])
     proof = upload_proof(client, tokens["prepress"], order["id"], png_bytes())
@@ -269,7 +269,34 @@ def test_workshop_complete_marks_order_completed(client, tokens):
     claim = client.post(f"/api/workshop/permits/{pid}/claim", json={"station": "WS-03"},
                         headers=auth(tokens["workshop2"]))
     wo_id = claim.json()["work_order"]["id"]
+
+    # 开工即按固定策略生成质检单元（40 份 / 20 份每单元 = 2 单元，各 2 试样）
+    units = client.get(f"/api/qc/orders/{order['id']}/units",
+                       headers=auth(tokens["workshop2"])).json()["units"]
+    assert len(units) == 2 and all(u["sample_count"] == 2 for u in units)
+
+    # 车间完工上报：此时还没质检放行，订单不能变成 completed
     done = client.post(f"/api/workshop/work-orders/{wo_id}/complete", headers=auth(tokens["workshop2"]))
     assert done.status_code == 200 and done.json()["work_order"]["status"] == "completed"
+    detail = client.get(f"/api/orders/{order['id']}", headers=auth(tokens["customer"])).json()
+    assert detail["status"] == "claimed"
+
+    checks = {"check_content": True, "check_paper": True, "check_duplex": True, "check_soil": True}
+    for u in units:
+        client.post(f"/api/workshop/units/{u['id']}/produce", json={}, headers=auth(tokens["workshop2"]))
+        ir = client.post(f"/api/qc/units/{u['id']}/inspect",
+                         json={"checks": checks, "note": "四项合格"}, headers=auth(tokens["qc"]))
+        assert ir.status_code == 200, ir.text
+
+    # 配送只领已放行份；全部领走后订单才完结
+    deliverable = client.get("/api/delivery/deliverable",
+                             headers=auth(tokens["delivery"])).json()["units"]
+    mine = [u for u in deliverable if u["order_id"] == order["id"]]
+    assert sum(u["pickable_qty"] for u in mine) == 40
+    for u in mine:
+        pr = client.post(f"/api/delivery/units/{u['id']}/pick",
+                         json={"qty": u["pickable_qty"], "note": "配送"},
+                         headers=auth(tokens["delivery"]))
+        assert pr.status_code == 200, pr.text
     detail = client.get(f"/api/orders/{order['id']}", headers=auth(tokens["customer"])).json()
     assert detail["status"] == "completed"
